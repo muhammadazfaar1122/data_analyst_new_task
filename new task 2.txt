@@ -1,0 +1,252 @@
+# Customer Segmentation — Mall Customers (K-Means + PCA/t-SNE)
+# Requirements: pandas, numpy, matplotlib, sklearn
+# Run in Jupyter/Colab. Upload 'Mall_Customers.csv' to use actual data (script auto-detects).
+
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from sklearn.manifold import TSNE
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+from sklearn.pipeline import Pipeline
+
+# ------------------------------
+# 0) Load dataset (or synthesize)
+# ------------------------------
+def try_load_mall():
+    for fname in ["Mall_Customers.csv", "Mall Customers.csv", "mall_customers.csv"]:
+        if os.path.exists(fname):
+            try:
+                return pd.read_csv(fname), fname
+            except Exception:
+                pass
+    return None, None
+
+df, source = try_load_mall()
+
+def synthesize_mall(n=500, random_state=42):
+    rng = np.random.default_rng(random_state)
+    age = rng.integers(18, 70, n)
+    gender = rng.choice(["Male","Female"], n)
+    annual_income = (rng.normal(60, 28, n) * 1000).clip(10_000, 250_000).round(-2)
+    spending_score = rng.integers(1, 101, n)
+    return pd.DataFrame({
+        "CustomerID": np.arange(1, n+1),
+        "Gender": gender,
+        "Age": age,
+        "Annual Income (k$)": (annual_income/1000).round(1),
+        "Spending Score (1-100)": spending_score
+    })
+
+if df is None:
+    df = synthesize_mall()
+    source = "(synthetic dataset generated)"
+
+print("Data source:", source)
+print("Shape:", df.shape)
+print(df.head())
+
+# ------------------------------
+# 1) EDA
+# ------------------------------
+print("\n--- Basic stats ---")
+print(df.describe(include='all'))
+
+# Histograms for numeric columns
+num_cols = [c for c in df.columns if df.dtype != 'O' and c != 'CustomerID'] if 'CustomerID' in df.columns else df.select_dtypes(include=[np.number]).columns.tolist()
+# More robust selection:
+num_cols = [c for c in df.columns if df not in ['CustomerID','Gender'] and (pd.api.types.is_numeric_dtype(df[c]))]
+
+for col in num_cols:
+    plt.figure()
+    plt.hist(df[col].dropna(), bins=30)
+    plt.title(f"Histogram: {col}")
+    plt.xlabel(col)
+    plt.ylabel("Count")
+    plt.tight_layout()
+    plt.savefig(f"/mnt/data/hist_{col.replace(' ','_')}.png")
+    plt.close()
+
+# Scatter matrix (pairwise) for the key numeric features (Age, Income, Spending)
+sel_cols = []
+for c in ["Age", "Annual Income (k$)", "Spending Score (1-100)"]:
+    if c in df.columns:
+        sel_cols.append(c)
+
+if len(sel_cols) >= 2:
+    pd.plotting.scatter_matrix(df[sel_cols], figsize=(8,8))
+    plt.suptitle("Pairwise scatter matrix")
+    plt.tight_layout()
+    plt.savefig("/mnt/data/pairwise_scatter.png")
+    plt.close()
+
+# ------------------------------
+# 2) Preprocess & Features
+# ------------------------------
+# Choose features to cluster on — commonly Annual Income and Spending Score, optionally Age
+features = []
+for candidate in ["Annual Income (k$)", "Spending Score (1-100)", "Age"]:
+    if candidate in df.columns:
+        features.append(candidate)
+
+X = df[features].copy().astype(float)
+
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+
+# ------------------------------
+# 3) Find optimal k (Elbow + Silhouette)
+# ------------------------------
+sse = []
+sil_scores = []
+K_range = range(2, 11)
+for k in K_range:
+    kmeans = KMeans(n_clusters=k, n_init=20, random_state=42)
+    labels = kmeans.fit_predict(X_scaled)
+    sse.append(kmeans.inertia_)
+    sil_scores.append(silhouette_score(X_scaled, labels))
+
+# Plot elbow
+plt.figure()
+plt.plot(list(K_range), sse, marker='o')
+plt.title("Elbow Method (SSE) — choose k")
+plt.xlabel("k")
+plt.ylabel("SSE (inertia)")
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("/mnt/data/elbow_sse.png")
+plt.close()
+
+# Plot silhouette by k
+plt.figure()
+plt.plot(list(K_range), sil_scores, marker='o')
+plt.title("Silhouette Score by k")
+plt.xlabel("k")
+plt.ylabel("Silhouette Score")
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("/mnt/data/silhouette_by_k.png")
+plt.close()
+
+print("\nElbow SSE:", dict(zip(K_range, [round(v,2) for v in sse])))
+print("Silhouette scores:", dict(zip(K_range, [round(v,3) for v in sil_scores])))
+
+# Choose k: pick k with highest silhouette or elbow knee.
+# We'll choose the k with the maximum silhouette_score for robustness:
+best_k = K_range[int(np.argmax(sil_scores))]
+print("Chosen k based on silhouette:", best_k)
+
+# ------------------------------
+# 4) Fit final KMeans
+# ------------------------------
+kmeans_final = KMeans(n_clusters=best_k, n_init=50, random_state=42)
+labels_final = kmeans_final.fit_predict(X_scaled)
+df['Cluster'] = labels_final
+
+# Save cluster assignments
+out_csv = "/mnt/data/mall_customers_with_clusters.csv"
+df.to_csv(out_csv, index=False)
+print("Saved cluster assignments to:", out_csv)
+
+# ------------------------------
+# 5) Dimensionality reduction for visualization: PCA & t-SNE
+# ------------------------------
+# PCA 2D
+pca = PCA(n_components=2, random_state=42)
+X_pca = pca.fit_transform(X_scaled)
+plt.figure(figsize=(8,6))
+for k in sorted(np.unique(labels_final)):
+    idx = labels_final == k
+    plt.scatter(X_pca[idx,0], X_pca[idx,1], label=f"Cluster {k}", alpha=0.7)
+plt.legend()
+plt.title("KMeans clusters visualized with PCA (2D)")
+plt.xlabel("PC1")
+plt.ylabel("PC2")
+plt.tight_layout()
+plt.savefig("/mnt/data/pca_clusters.png")
+plt.close()
+
+# t-SNE (slower but useful)
+tsne = TSNE(n_components=2, random_state=42, init='pca', learning_rate='auto')
+X_tsne = tsne.fit_transform(X_scaled)
+plt.figure(figsize=(8,6))
+for k in sorted(np.unique(labels_final)):
+    idx = labels_final == k
+    plt.scatter(X_tsne[idx,0], X_tsne[idx,1], label=f"Cluster {k}", alpha=0.7)
+plt.legend()
+plt.title("KMeans clusters visualized with t-SNE (2D)")
+plt.tight_layout()
+plt.savefig("/mnt/data/tsne_clusters.png")
+plt.close()
+
+# ------------------------------
+# 6) Cluster profiling
+# ------------------------------
+profile_cols = features[:] + ['Cluster']
+cluster_profile = df[profile_cols].groupby('Cluster').agg(['count','mean','median']).transpose()
+# Simpler summary per cluster
+summary = df.groupby('Cluster').agg(
+    size = ('Cluster', 'count'),
+    age_mean = ('Age', 'mean') if 'Age' in df.columns else ('Cluster', lambda x: np.nan),
+    income_mean = ('Annual Income (k$)', 'mean') if 'Annual Income (k$)' in df.columns else ('Cluster', lambda x: np.nan),
+    spend_mean = ('Spending Score (1-100)', 'mean') if 'Spending Score (1-100)' in df.columns else ('Cluster', lambda x: np.nan)
+).round(2)
+
+print("\nCluster summary:")
+print(summary)
+
+# Save cluster summary
+summary.to_csv("/mnt/data/cluster_summary.csv")
+
+# ------------------------------
+# 7) Marketing strategy suggestions per cluster (example heuristics)
+# ------------------------------
+strategies = {}
+for k, row in summary.iterrows():
+    size = int(row['size'])
+    inc = float(row['income_mean']) if not np.isnan(row['income_mean']) else None
+    spend = float(row['spend_mean']) if not np.isnan(row['spend_mean']) else None
+    age = float(row['age_mean']) if not np.isnan(row['age_mean']) else None
+
+    # Heuristic rules to create a readable suggestion:
+    if spend is None:
+        strat = "Insufficient data to provide tailored suggestions."
+    else:
+        if spend >= 75 and inc >= 70:
+            strat = ("High spenders with high income: premium loyalty programs, VIP events, "
+                     "personalized high-ticket product campaigns, cross-sell high-margin items.")
+        elif spend >= 75 and inc < 70:
+            strat = ("High spenders but moderate income: targeted promotions for frequent purchases, "
+                     "installment/payment options for higher tickets, emphasize value & reward points.")
+        elif spend < 40 and inc >= 70:
+            strat = ("High income but low spending: engagement campaigns, personalized recommendations, "
+                     "exclusive previews to convert them into buyers; emphasize convenience and status.")
+        elif spend < 40 and inc < 70:
+            strat = ("Low spenders and low income: value-driven offers, discounts, bundle deals, "
+                     "budget-friendly ads, emphasize cost savings and essentials.")
+        else:
+            strat = ("Mid-range spenders: targeted seasonal offers, remarketing with personalized deals, "
+                     "upsell with small incentives and timely reminders.")
+    strategies[k] = {
+        "cluster_size": size,
+        "avg_income_k$": round(inc,2) if inc is not None else None,
+        "avg_spend_score": round(spend,2) if spend is not None else None,
+        "avg_age": round(age,1) if age is not None else None,
+        "suggested_strategy": strat
+    }
+
+print("\n--- Suggested marketing strategies per cluster ---")
+for k, s in strategies.items():
+    print(f"\nCluster {k} (size={s['cluster_size']}):")
+    print(f" - Avg Income (k$): {s['avg_income_k$']}")
+    print(f" - Avg Spend Score: {s['avg_spend_score']}")
+    print(f" - Avg Age: {s['avg_age']}")
+    print(f" - Strategy: {s['suggested_strategy']}")
+
+# Save strategies to CSV
+pd.DataFrame.from_dict(strategies, orient='index').to_csv("/mnt/data/cluster_strategies.csv")
+print("\nSaved strategies and visualizations to /mnt/data/")

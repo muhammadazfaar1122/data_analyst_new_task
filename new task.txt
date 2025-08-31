@@ -1,0 +1,172 @@
+import os
+import math
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.metrics import confusion_matrix, f1_score, roc_curve, auc
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.ensemble import RandomForestClassifier
+
+# ------------------------------
+# 1) Load dataset
+# ------------------------------
+
+def try_load_csv():
+    for fname in ["bank.csv", "bank-full.csv"]:
+        if os.path.exists(fname):
+            try:
+                return pd.read_csv(fname, sep=";"), fname
+            except:
+                return pd.read_csv(fname), fname
+    return None, None
+
+df, used_file = try_load_csv()
+
+# Generate synthetic dataset if CSV not found
+def synthesize_data(n=5000, random_state=42):
+    rng = np.random.default_rng(random_state)
+    jobs = ["admin.", "blue-collar", "entrepreneur", "housemaid", "management",
+            "retired", "self-employed", "services", "student", "technician", "unemployed", "unknown"]
+    marital = ["married", "single", "divorced"]
+    education = ["primary", "secondary", "tertiary", "unknown"]
+    housing = ["no", "yes"]
+    loan = ["no", "yes"]
+    contact = ["cellular", "telephone"]
+    months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+    poutcome = ["failure","success","other","unknown"]
+
+    age = rng.integers(18, 95, n)
+    job = rng.choice(jobs, n)
+    marital_col = rng.choice(marital, n)
+    education_col = rng.choice(education, n)
+    balance = rng.normal(1500, 2300, n).round().astype(int)
+    housing_col = rng.choice(housing, n)
+    loan_col = rng.choice(loan, n)
+    contact_col = rng.choice(contact, n)
+    day = rng.integers(1, 31, n)
+    month = rng.choice(months, n)
+    duration = np.clip(rng.normal(260, 220, n), 0, None).astype(int)
+    campaign = np.clip(rng.poisson(2, n)+1, 1, None)
+    pdays = rng.integers(-1, 999, n)
+    previous = np.clip(rng.poisson(0.5, n), 0, None)
+    poutcome_col = rng.choice(poutcome, n)
+
+    # Logistic function for target
+    base = -2.2 + (age - 40)*0.005 + (duration/200.0)*0.4 + (previous>1)*0.15
+    prob = 1/(1+np.exp(-base))
+    y = (rng.random(n) < prob).astype(int)
+
+    return pd.DataFrame({
+        "age": age, "job": job, "marital": marital_col, "education": education_col,
+        "balance": balance, "housing": housing_col, "loan": loan_col, "contact": contact_col,
+        "day": day, "month": month, "duration": duration, "campaign": campaign,
+        "pdays": pdays, "previous": previous, "poutcome": poutcome_col,
+        "y": np.where(y==1, "yes", "no")
+    })
+
+if df is None:
+    df = synthesize_data()
+    used_file = "(synthetic dataset)"
+
+print("Dataset source:", used_file)
+print(df.head())
+print(df["y"].value_counts())
+
+# ------------------------------
+# 2) Preprocessing
+# ------------------------------
+categorical_cols = [c for c in df.columns if df[c].dtype == "O" and c != "y"]
+numeric_cols = [c for c in df.columns if c not in categorical_cols + ["y"]]
+
+X = df[categorical_cols + numeric_cols]
+y = df["y"].map({"yes":1, "no":0})
+
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42, stratify=y
+)
+
+preprocess = ColumnTransformer([
+    ("cat", OneHotEncoder(handle_unknown="ignore", sparse=False), categorical_cols),
+    ("num", StandardScaler(), numeric_cols)
+])
+
+# ------------------------------
+# 3) Models
+# ------------------------------
+pipe_lr = Pipeline([("prep", preprocess), ("clf", LogisticRegression(max_iter=200))])
+pipe_rf = Pipeline([("prep", preprocess), ("clf", RandomForestClassifier(n_estimators=300, random_state=42))])
+
+pipe_lr.fit(X_train, y_train)
+pipe_rf.fit(X_train, y_train)
+
+# ------------------------------
+# 4) Evaluation
+# ------------------------------
+def plot_conf_matrix(cm, title):
+    plt.figure()
+    plt.imshow(cm, cmap="Blues")
+    plt.title(title)
+    for (i,j), val in np.ndenumerate(cm):
+        plt.text(j,i,val,ha="center",va="center")
+    plt.xlabel("Predicted")
+    plt.ylabel("True")
+    plt.show()
+
+y_pred_lr = pipe_lr.predict(X_test)
+y_pred_rf = pipe_rf.predict(X_test)
+
+cm_lr = confusion_matrix(y_test, y_pred_lr)
+cm_rf = confusion_matrix(y_test, y_pred_rf)
+
+plot_conf_matrix(cm_lr, "Confusion Matrix - Logistic Regression")
+plot_conf_matrix(cm_rf, "Confusion Matrix - Random Forest")
+
+print("F1 Logistic:", f1_score(y_test, y_pred_lr))
+print("F1 RF:", f1_score(y_test, y_pred_rf))
+
+# ROC
+y_prob_lr = pipe_lr.predict_proba(X_test)[:,1]
+y_prob_rf = pipe_rf.predict_proba(X_test)[:,1]
+fpr_lr, tpr_lr, _ = roc_curve(y_test, y_prob_lr)
+fpr_rf, tpr_rf, _ = roc_curve(y_test, y_prob_rf)
+
+plt.figure()
+plt.plot(fpr_lr, tpr_lr, label="LogReg")
+plt.plot(fpr_rf, tpr_rf, label="RandomForest")
+plt.plot([0,1],[0,1],"--")
+plt.legend()
+plt.title("ROC Curve")
+plt.show()
+
+# ------------------------------
+# 5) Local Explanation (LIME-style)
+# ------------------------------
+ohe = pipe_lr.named_steps["prep"].named_transformers_["cat"]
+all_features = list(ohe.get_feature_names_out(categorical_cols)) + numeric_cols
+
+def local_explain(instance, model, n_samples=500):
+    rng = np.random.default_rng(42)
+    samples = []
+    for _ in range(n_samples):
+        row = {}
+        for c in categorical_cols:
+            row[c] = rng.choice(X_train[c].unique())
+        for c in numeric_cols:
+            row[c] = instance[c].iloc[0] + rng.normal(0, X_train[c].std())
+        samples.append(row)
+    df_samples = pd.DataFrame(samples)
+    probs = model.predict_proba(df_samples)[:,1]
+    Xt = pipe_lr.named_steps["prep"].transform(df_samples)
+    ridge = Ridge(alpha=1.0).fit(Xt, probs)
+    return pd.Series(ridge.coef_, index=all_features).sort_values(ascending=False)
+
+# Explain 5 random predictions
+for idx in X_test.sample(5, random_state=1).index:
+    print(f"\n--- Local Explanation for test index {idx} ---")
+    print("Pred prob (LogReg):", pipe_lr.predict_proba(X_test.loc[[idx]])[:,1][0])
+    print(local_explain(X_test.loc[[idx]], pipe_lr).head(5))
